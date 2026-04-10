@@ -6,3 +6,6 @@ groq
 openai
 python-docx
 reportlab
+pdf2image
+pytesseract
+Pillow

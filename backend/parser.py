@@ -14,21 +14,92 @@ load_dotenv()
 SKILL_CACHE = {}
 
 def extract_text_from_pdf(file_bytes: bytes) -> str:
-    """Extract text from PDF using pdfplumber."""
+    """Extract text from PDF using pdfplumber with basic column handling and OCR fallback.
+
+    This function attempts the following, in order:
+    1. Use pdfplumber's `extract_text()` for each page.
+    2. If tables are present on a page, flatten table rows into text.
+    3. If the page text is empty or looks fragmented, perform a simple column split
+       by using the median character x-coordinate and extracting left then right.
+    4. If no text is recovered at all, try an OCR fallback using `pdf2image` + `pytesseract`.
+
+    Note: OCR requires system-level Tesseract and the `pdf2image` dependency (poppler).
+    """
     text = ""
     with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as temp_pdf:
         temp_pdf.write(file_bytes)
         temp_path = temp_pdf.name
-    
+
     try:
         with pdfplumber.open(temp_path) as pdf:
             for page in pdf.pages:
-                page_text = page.extract_text()
+                # Primary extraction
+                try:
+                    page_text = page.extract_text() or ""
+                except Exception:
+                    page_text = ""
+
+                # Try to include any table content if present
+                try:
+                    tables = page.extract_tables()
+                    if tables:
+                        for table in tables:
+                            for row in table:
+                                if row:
+                                    row_text = " ".join([c for c in row if c])
+                                    if row_text.strip():
+                                        page_text += ("\n" + row_text)
+                except Exception:
+                    # Non-fatal: ignore table extraction errors
+                    pass
+
+                # Simple column heuristic: if page_text is empty or short, try splitting
+                if not page_text.strip():
+                    try:
+                        chars = page.chars
+                        if chars:
+                            x_centers = [ (c.get('x0', 0) + c.get('x1', 0)) / 2.0 for c in chars ]
+                            if len(x_centers) >= 4:
+                                median_x = sorted(x_centers)[len(x_centers)//2]
+                                left = page.crop((0, 0, median_x, page.height)).extract_text() or ""
+                                right = page.crop((median_x, 0, page.width, page.height)).extract_text() or ""
+                                # Prefer left+right if it yields something
+                                if (left + right).strip():
+                                    page_text = left + "\n" + right
+                    except Exception:
+                        pass
+
+                # Append page text
                 if page_text:
                     text += page_text + "\n"
+
+        # If we couldn't extract any text, attempt OCR fallback
+        if not text.strip():
+            try:
+                # Local imports for optional heavy deps
+                from pdf2image import convert_from_path
+                import pytesseract
+                from PIL import Image
+
+                images = convert_from_path(temp_path)
+                ocr_text = ""
+                for im in images:
+                    try:
+                        ocr_text += pytesseract.image_to_string(im) + "\n"
+                    except Exception:
+                        # If Tesseract fails on one image, continue with others
+                        continue
+
+                if ocr_text.strip():
+                    text = ocr_text
+            except Exception:
+                # OCR fallback not available or failed; return whatever we have (likely empty)
+                pass
+
     finally:
         if os.path.exists(temp_path):
             os.remove(temp_path)
+
     return text
 
 def extract_text_from_docx(file_bytes: bytes) -> str:
